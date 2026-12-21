@@ -131,11 +131,17 @@ export function parserReleve(texte) {
       .replace(/[-−–+€>»›«©®|]/g, " ")
       .replace(/\s+/g, " ")
       .trim();
+    // Icône du marchand lue comme une lettre ou un symbole en tête de ligne (« Ô », « @ », « G ») : on l'enlève.
+    const sansIcone = libelle.replace(/^(?:(?:\S|\S?[^A-Za-zÀ-ÿ\s]\S?)\s+)+/, "").replace(/[?>]+$/, "").trim();
+    if (/[A-Za-zÀ-ÿ]{3,}/.test(sansIcone)) libelle = sansIcone;
     if (!/[A-Za-zÀ-ÿ]{2,}/.test(libelle)) libelle = libellePrecedent;
     libellePrecedent = "";
     const ligne = { date, montant: Math.abs(dernier.valeur), libelle: (libelle || "Dépense").slice(0, 60) };
     lignes.push(ligne);
-    if (!date) sansDate.push(ligne);
+    if (!date) {
+      ligne.dateEstimee = true; // date déduite : sert à fusionner les captures qui se chevauchent
+      sansDate.push(ligne);
+    }
   }
   const auj = new Date();
   for (const x of sansDate) if (!x.date) x.date = enIso(auj.getFullYear(), auj.getMonth() + 1, auj.getDate());
@@ -178,4 +184,32 @@ export async function preparerImage(fichier) {
   } catch (e) {
     return fichier; // pas de préparation possible : on lit l'image telle quelle
   }
+}
+
+// Plusieurs captures d'un même relevé se chevauchent : une même opération peut apparaître deux fois.
+// On la garde une seule fois : même montant, libellé proche, et même date (ou date déduite à 3 jours près).
+const motsDe = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[^a-z ]/g, " ").split(/\s+/).filter((m) => m.length >= 4);
+const libellesProches = (a, b) => {
+  const ma = motsDe(a);
+  const mb = motsDe(b);
+  if (!ma.length || !mb.length) return true; // libellé illisible : le montant et la date suffisent
+  return ma.some((x) => mb.some((y) => x.startsWith(y.slice(0, 4)) || y.startsWith(x.slice(0, 4))));
+};
+const ecartJours = (a, b) => Math.abs(new Date(a) - new Date(b)) / 864e5;
+
+export function fusionnerCaptures(listes) {
+  const toutes = listes.flat();
+  // les dates sûres d'abord, pour que ce soit elles qu'on garde
+  toutes.sort((a, b) => Number(!!a.dateEstimee) - Number(!!b.dateEstimee));
+  const gardees = [];
+  for (const l of toutes) {
+    const doublon = gardees.some(
+      (g) =>
+        Math.round(g.montant * 100) === Math.round(l.montant * 100) &&
+        libellesProches(g.libelle, l.libelle) &&
+        (g.date === l.date || ((g.dateEstimee || l.dateEstimee) && ecartJours(g.date, l.date) <= 3)),
+    );
+    if (!doublon) gardees.push(l);
+  }
+  return gardees.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 }
