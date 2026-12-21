@@ -1,6 +1,6 @@
 import React from "react";
 import { supabase } from "../lib/supabase.js";
-import { parserReleve, preparerImage } from "../lib/releveImage.js";
+import { parserReleve, preparerImage, fusionnerCaptures } from "../lib/releveImage.js";
 import { classer, lireFichierPdf, nomOperation } from "../lib/importReleve.js";
 import { trouverGroupes } from "../lib/rapprochement.js";
 
@@ -119,8 +119,9 @@ export function VerifierReleve({ user, onSupprimer }) {
   };
 
   const lireFichier = async (e) => {
-    const f = e.target.files && e.target.files[0];
+    const fichiers = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = "";
+    const f = fichiers[0];
     if (!f) return;
     setBusy(true);
     setMsg("Lecture du relevé…");
@@ -153,24 +154,40 @@ export function VerifierReleve({ user, onSupprimer }) {
         setBusy(false);
         return;
       }
-      const image = await preparerImage(f);
+      // Captures d'écran : une ou plusieurs, lues l'une après l'autre puis rassemblées.
+      const images = Array.from(fichiers);
       const { createWorker } = await import("tesseract.js");
       const worker = await createWorker("fra");
-      let text = (await worker.recognize(image)).data.text;
-      let rel = parserReleve(text);
-      if (!rel.length) {
-        // 2e essai : lecture en bloc uniforme, mieux adaptée aux listes d'opérations
-        await worker.setParameters({ tessedit_pageseg_mode: "6" });
-        text = (await worker.recognize(image)).data.text;
-        rel = parserReleve(text);
+      const listes = [];
+      const textes = [];
+      for (const [n, fichierImage] of images.entries()) {
+        if (images.length > 1) setMsg(`Lecture de la capture ${n + 1} / ${images.length}…`);
+        const image = await preparerImage(fichierImage);
+        await worker.setParameters({ tessedit_pageseg_mode: "3" });
+        let text = (await worker.recognize(image)).data.text;
+        let lues = parserReleve(text);
+        if (!lues.length) {
+          // 2e essai : lecture en bloc uniforme, mieux adaptée aux listes d'opérations
+          await worker.setParameters({ tessedit_pageseg_mode: "6" });
+          text = (await worker.recognize(image)).data.text;
+          lues = parserReleve(text);
+        }
+        listes.push(lues);
+        textes.push(text);
       }
       await worker.terminate();
-      setTexteLu(text);
+      const brutes = listes.flat().length;
+      const rel = fusionnerCaptures(listes);
+      setTexteLu(textes.join("\n\n"));
       setLignesRel(rel);
       setSource(
-        `📷 Capture d'écran lue par reconnaissance de texte : ${rel.length} lignes (moins fiable que le PDF)`,
+        images.length > 1
+          ? `📷 ${images.length} captures lues : ${rel.length} lignes` +
+              (brutes > rel.length ? ` (${brutes - rel.length} en double retirées)` : "") +
+              " — moins fiable que le PDF"
+          : `📷 Capture d'écran lue par reconnaissance de texte : ${rel.length} lignes (moins fiable que le PDF)`,
       );
-      if (!rel.length) setMsg("Aucune ligne lue sur cette image.");
+      if (!rel.length) setMsg("Aucune ligne lue sur ces images.");
       else {
         setMsg("");
         await comparer(rel);
@@ -241,28 +258,21 @@ export function VerifierReleve({ user, onSupprimer }) {
     setResultat((r) => ({ ...r, manquants: r.manquants.filter((x) => x !== m), ok: [...r.ok, m] }));
   };
 
+  // Titre complet sur sa propre ligne (pour savoir à quelle enveloppe l'attribuer),
+  // puis date, montant et actions en dessous.
   const ligneRel = (x, extra) => (
     <div
       key={x.id || x.date + x.montant + x.libelle}
-      style={{
-        display: "flex",
-        gap: 8,
-        alignItems: "center",
-        fontSize: 13,
-        padding: "6px 0",
-        borderBottom: "1px solid var(--line, #dbeaec)",
-      }}
+      style={{ fontSize: 13, padding: "8px 0", borderBottom: "1px solid var(--line, #dbeaec)" }}
     >
-      <span style={{ width: 52, opacity: 0.6 }}>
-        {x.date.slice(8)}/{x.date.slice(5, 7)}
-      </span>
-      <span
-        style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-      >
-        {x.libelle}
-      </span>
-      <span style={{ width: 84, textAlign: "right" }}>{eur(x.montant)}</span>
-      {extra}
+      <div style={{ fontWeight: 700, overflowWrap: "anywhere", marginBottom: 4 }}>{x.libelle}</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <span style={{ width: 46, opacity: 0.6 }}>
+          {x.date.slice(8)}/{x.date.slice(5, 7)}
+        </span>
+        <span style={{ flex: 1, minWidth: 0 }}>{eur(x.montant)}</span>
+        {extra}
+      </div>
     </div>
   );
 
@@ -280,6 +290,7 @@ export function VerifierReleve({ user, onSupprimer }) {
         ref={fichierRef}
         type="file"
         accept="image/*"
+        multiple
         onChange={lireFichier}
         style={{ display: "none" }}
         aria-label="Capture d'écran du relevé"
@@ -358,7 +369,7 @@ export function VerifierReleve({ user, onSupprimer }) {
                   aria-label={`Catégorie de ${m.libelle}`}
                   value={choix[idx] || ""}
                   onChange={(e) => setChoix((c) => ({ ...c, [idx]: e.target.value }))}
-                  style={{ fontSize: 12, maxWidth: 110 }}
+                  style={{ fontSize: 12, maxWidth: 150 }}
                 >
                   {lignesBudget.map((b) => (
                     <option key={b.line_key} value={b.line_key}>
